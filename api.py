@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import time
 import uuid
 from dataclasses import dataclass
@@ -40,6 +41,8 @@ from .const import (
     LEGACY_LOCK_COMMAND,
     LEGACY_UNLOCK_COMMAND,
 )
+
+_LOGGER = logging.getLogger(__name__)
 
 _DYNAMIC_BACKEND_ERROR_CODE = "0x01130009"
 _INVALID_SCOPE_ERROR_CODE = "0001-01-1150"
@@ -528,7 +531,21 @@ class HondaLinkAPI:
         await self.async_ensure_login()
         url = f"{API_BASE}{path}"
         headers = self._api_headers(bearer_token_header=bearer_token_header)
-        data = await self._send(method, url, headers=headers, json_body=json_body)
+        try:
+            data = await self._send(method, url, headers=headers, json_body=json_body)
+        except HondaLinkAuthError as err:
+            if not retry or err.status != 401:
+                raise
+            # Honda stopped accepting the saved token before its saved expiry.
+            # Without this, every setup retry reused the same dead token and
+            # failed with "Request not authorized" until it expired. Start over
+            # the way first setup does: new client registration, new login.
+            _LOGGER.debug("HondaLink rejected the saved token (HTTP 401); logging in again")
+            self.access_token = None
+            self.client_reg_key = None
+            await self.async_login()
+            headers = self._api_headers(bearer_token_header=bearer_token_header)
+            return await self._send(method, url, headers=headers, json_body=json_body)
 
         error_code = str((data.get("Header") or {}).get("ErrorCode") or "")
         if retry and error_code == "401":

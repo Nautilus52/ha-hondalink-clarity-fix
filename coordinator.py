@@ -5,7 +5,7 @@ import logging
 from typing import Any
 
 from homeassistant.config_entries import ConfigEntry
-from homeassistant.core import HomeAssistant
+from homeassistant.core import HomeAssistant, callback
 from homeassistant.exceptions import ConfigEntryError, HomeAssistantError
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
 
@@ -43,6 +43,7 @@ def unsupported_vehicle_message(vehicle_info: dict[str, Any] | None) -> str:
 class HondaLinkDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
     def __init__(self, hass: HomeAssistant, entry: ConfigEntry, api: HondaLinkAPI) -> None:
         self.api = api
+        self.entry = entry
         self.vin = entry.data[CONF_VIN]
         self.vehicle_info: dict[str, Any] = entry.data.get(CONF_VEHICLE_INFO) or {}
         interval = int(entry.options.get(CONF_SCAN_INTERVAL, DEFAULT_SCAN_INTERVAL))
@@ -55,13 +56,22 @@ class HondaLinkDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
 
     async def _async_update_data(self) -> dict[str, Any]:
         try:
-            return await self.api.async_get_dashboard_latest(self.vin)
+            data = await self.api.async_get_dashboard_latest(self.vin)
         except HondaLinkUnsupportedVehicleError as err:
             # Permanent: stop Home Assistant from retrying setup forever.
             _LOGGER.debug("Dashboard request rejected as unsupported: %s", err)
             raise ConfigEntryError(unsupported_vehicle_message(self.vehicle_info)) from err
         except HondaLinkError as err:
             raise UpdateFailed(str(err)) from err
+        self._async_save_auth()
+        return data
+
+    @callback
+    def _async_save_auth(self) -> None:
+        """Store a token obtained by a re-login, so a restart does not reuse the old one."""
+        auth = self.api.export_auth_data()
+        if any(self.entry.data.get(key) != value for key, value in auth.items()):
+            self.hass.config_entries.async_update_entry(self.entry, data={**self.entry.data, **auth})
 
     @property
     def ev_dashboard(self) -> bool:
