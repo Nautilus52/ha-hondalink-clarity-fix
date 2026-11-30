@@ -5,7 +5,7 @@ from typing import Any, Callable
 
 from homeassistant.components.sensor import SensorDeviceClass, SensorEntity, SensorEntityDescription, SensorStateClass
 from homeassistant.config_entries import ConfigEntry
-from homeassistant.const import PERCENTAGE, UnitOfLength, UnitOfPressure, UnitOfSpeed, UnitOfTemperature
+from homeassistant.const import PERCENTAGE, UnitOfLength, UnitOfPressure, UnitOfSpeed, UnitOfTemperature, UnitOfTime
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 
@@ -22,8 +22,10 @@ from .coordinator import (
 )
 from .entity import HondaLinkEntity
 from .util import (
+    ev_charging_level,
     ev_info,
     ev_total_range,
+    ev_time_to_full,
     ev_unit,
     ev_value,
     find_12v_battery_candidates,
@@ -283,6 +285,27 @@ SENSORS: tuple[HondaLinkSensorDescription, ...] = (
         exists_fn=_ev_has("extTemp"),
         unit_fn=_ev_temperature_unit("extTemp"),
         value_fn=lambda body: to_float(ev_value(body, "extTemp")),
+    ),
+    # Created for every Clarity: these fields may only be reported while charging.
+    HondaLinkSensorDescription(
+        key="charging_level",
+        translation_key="charging_level",
+        icon="mdi:ev-plug-type1",
+        device_class=SensorDeviceClass.ENUM,
+        options=["level_1", "level_2", "dc_fast", "not_charging"],
+        ev_only=True,
+        exists_fn=lambda body: True,
+        value_fn=ev_charging_level,
+    ),
+    HondaLinkSensorDescription(
+        key="time_to_full",
+        translation_key="time_to_full",
+        icon="mdi:battery-clock",
+        device_class=SensorDeviceClass.DURATION,
+        native_unit_of_measurement=UnitOfTime.MINUTES,
+        ev_only=True,
+        exists_fn=lambda body: True,
+        value_fn=ev_time_to_full,
     ),
     # Shown by HondaLinkCommandSensor: a command's progress while Home Assistant
     # follows it, otherwise Honda's report of the latest command (also from the app).

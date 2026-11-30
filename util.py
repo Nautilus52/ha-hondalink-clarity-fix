@@ -519,3 +519,33 @@ def climate_schedule_request(
         "item_holiday": {"start_time": start_raw, "valid": "off"},
         "item_weekday": {"start_time": start_raw, "valid": "on" if enabled else "off"},
     }
+
+
+# chargeMode while charging, as the app labels it (tm/a): 0 = 120 V, 1 = 240 V, 2 = rapid.
+_CHARGING_LEVELS = {"0": "level_1", "1": "level_2", "2": "dc_fast"}
+
+
+def ev_charging_level(body: dict[str, Any]) -> str | None:
+    if "chargeStatus" not in ev_info(body):
+        return None
+    if str(ev_value(body, "chargeStatus")) != "1":
+        return "not_charging"
+    return _CHARGING_LEVELS.get(str(ev_value(body, "chargeMode")))
+
+
+def ev_time_to_full(body: dict[str, Any]) -> float | None:
+    """Minutes until the battery is full, while charging.
+
+    A 2021 Clarity sends {"unit": "114", "isvalid": true}: the number sits in
+    "unit" and there is no "value". Take whichever of the two is a number.
+    """
+    if str(ev_value(body, "chargeStatus")) != "1":
+        return None
+    node = ev_info(body).get("timeToTargetSoc")
+    if not isinstance(node, dict) or not _ev_node_valid(node):
+        return None
+    for key in ("value", "unit"):
+        minutes = to_float(node.get(key))
+        if minutes is not None and 0 <= minutes < 10000:
+            return minutes
+    return None

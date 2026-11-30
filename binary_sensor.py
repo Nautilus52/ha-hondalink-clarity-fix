@@ -136,6 +136,16 @@ BINARY_SENSORS: tuple[HondaLinkBinarySensorDescription, ...] = (
         value_fn=lambda body: ev_flag(body, "acStatus"),
     ),
     HondaLinkBinarySensorDescription(
+        # The app shows the car warming its battery (in the cold) instead of charging.
+        key="battery_warming",
+        translation_key="battery_warming",
+        icon="mdi:thermometer-plus",
+        device_class=BinarySensorDeviceClass.HEAT,
+        ev_only=True,
+        exists_fn=lambda body: True,
+        value_fn=lambda body: ev_flag(body, "battWarmStatus"),
+    ),
+    HondaLinkBinarySensorDescription(
         key="ignition_on",
         translation_key="ignition_on",
         device_class=BinarySensorDeviceClass.POWER,

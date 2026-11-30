@@ -64,6 +64,11 @@
       "total_range": {"name": "Total range"},
       "cabin_temperature": {"name": "Cabin temperature"},
       "outside_temperature": {"name": "Outside temperature"},
+      "charging_level": {
+        "name": "Charging level",
+        "state": {"level_1": "Level 1 (120 V)", "level_2": "Level 2 (240 V)", "dc_fast": "DC fast", "not_charging": "Not charging"}
+      },
+      "time_to_full": {"name": "Time to full"},
       "remote_command": {"name": "Last remote command"}
     },
     "binary_sensor": {
@@ -77,7 +82,8 @@
       "plugged_in": {"name": "Plugged in"},
       "charging": {"name": "Charging"},
       "climate_on": {"name": "Climate on"},
-      "ignition_on": {"name": "Ignition on"}
+      "ignition_on": {"name": "Ignition on"},
+      "battery_warming": {"name": "Battery warming"}
     },
     "button": {
       "start_engine": {"name": "Start engine"},

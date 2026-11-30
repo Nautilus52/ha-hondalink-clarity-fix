@@ -13,7 +13,13 @@ from .util import dms_to_decimal, ev_value, get_path, status_body, to_float
 
 def _ev_position(body: dict) -> tuple[float | None, float | None]:
     # EV dashboard: evStatus.vehicleInfo.curPosLat/curPosLon, "+DD,MM,SS.ss" strings.
-    return dms_to_decimal(ev_value(body, "curPosLat")), dms_to_decimal(ev_value(body, "curPosLon"))
+    # A Clarity also reports the navigation unit's position; use it if the other is missing.
+    for prefix in ("curPos", "naviCurPos"):
+        lat = dms_to_decimal(ev_value(body, f"{prefix}Lat"))
+        lon = dms_to_decimal(ev_value(body, f"{prefix}Lon"))
+        if lat is not None and lon is not None:
+            return lat, lon
+    return None, None
 
 
 async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry, async_add_entities: AddEntitiesCallback) -> None:
@@ -48,7 +54,9 @@ class HondaLinkDeviceTracker(HondaLinkEntity, TrackerEntity):
         return dms_to_decimal(get_path(body, "gpsData.coordinate.longitude"))
 
     @property
-    def location_accuracy(self) -> int | None:
+    def location_accuracy(self) -> int:
         body = status_body(self.coordinator.data or {})
         radius = to_float(get_path(body, "gpsData.accuracy.radius"))
-        return int(radius) if radius is not None else None
+        # 0 when not reported (the Clarity), as TrackerEntity's default: Home
+        # Assistant's zone check fails on None.
+        return int(radius) if radius is not None else 0

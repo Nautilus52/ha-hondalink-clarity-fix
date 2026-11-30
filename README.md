@@ -99,8 +99,8 @@ Earlier app-debugging notes may mention `email` and `device_description`, but th
 
 Vehicles reporting `TelematicsPlatform` `2ZSPHEV` (2018-2021 Clarity Plug-In Hybrid) use the same dashboard endpoint with the EV request the HondaLink app sends for them. Confirmed on a 2021 Clarity. The integration creates:
 
-- Sensors: battery level, EV range, gas range, total range, cabin temperature, outside temperature, last update
-- Binary sensors: plugged in, charging (with the charge schedule as attributes), climate on, ignition on
+- Sensors: battery level, EV range, gas range, total range, cabin temperature, outside temperature, last update, charging level (Level 1 (120 V), Level 2 (240 V) or not charging) and time to full (minutes, while charging; Honda's estimate)
+- Binary sensors: plugged in, charging (with the charge schedule as attributes), climate on, ignition on, battery warming (the car is warming its battery instead of charging, in the cold)
 - Switches: Climate (remote climate on/off) and Charging (start/stop charging; the car must be plugged in)
 - Charge schedule: a Charge schedule switch, Charge schedule start and end times, and Charge schedule ends (When battery is full, or At end time)
 - Climate schedule: a Climate schedule switch, a Climate schedule time, and Climate schedule days (Every day, Weekdays or Weekends; a different set made in the HondaLink app shows as Custom)
