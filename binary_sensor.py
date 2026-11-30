@@ -7,10 +7,16 @@ from homeassistant.components.binary_sensor import BinarySensorDeviceClass, Bina
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
+from homeassistant.util import dt as dt_util
 
 from .const import DATA_COORDINATOR, DOMAIN
 from .entity import HondaLinkEntity
-from .util import any_light_on, any_open_state, ev_flag, ev_info, ev_value, get_path, hhmm, status_body
+from .util import any_light_on, any_open_state, ev_flag, ev_info, ev_value, get_path, schedule_time_to_local, status_body
+
+
+def _local_hhmm(value: Any) -> str | None:
+    local = schedule_time_to_local(value, dt_util.get_default_time_zone(), dt_util.now().date())
+    return local.strftime("%H:%M") if local else None
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -41,8 +47,9 @@ def _charge_attributes(body: dict[str, Any]) -> dict[str, Any]:
         "charge_status_code": ev_value(body, "chargeStatus"),
         "charge_mode_code": ev_value(body, "chargeMode1") or ev_value(body, "chargeMode"),
         "charge_timer_setting_code": ev_value(body, "currentTimerSetting"),
-        "scheduled_charge_start": hhmm(ev_value(body, "chargeStartTime1")),
-        "scheduled_charge_end": hhmm(ev_value(body, "chargeEndTime1")),
+        # Stored in UTC; shown in Home Assistant's time zone, as the app does.
+        "scheduled_charge_start": _local_hhmm(ev_value(body, "chargeStartTime1")),
+        "scheduled_charge_end": _local_hhmm(ev_value(body, "chargeEndTime1")),
     }
 
 

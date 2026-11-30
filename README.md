@@ -102,15 +102,19 @@ Vehicles reporting `TelematicsPlatform` `2ZSPHEV` (2018-2021 Clarity Plug-In Hyb
 - Sensors: battery level, EV range, gas range, total range, cabin temperature, outside temperature, last update
 - Binary sensors: plugged in, charging (with the charge schedule as attributes), climate on, ignition on
 - Switches: Climate (remote climate on/off) and Charging (start/stop charging; the car must be plugged in)
+- Charge schedule: a Charge schedule switch, Charge schedule start and end times, and Charge schedule ends (When battery is full, or At end time)
+- Climate schedule: a Climate schedule switch, a Climate schedule time, and Climate schedule days (Every day, Weekdays or Weekends; a different set made in the HondaLink app shows as Custom)
 - A Refresh button, which asks the car for fresh data and its location (the app's Find My Car)
 - A device tracker, filled in from the car's last reported location
 - A Last remote command sensor showing each command's progress: `Climate on: sending to Honda…`, `Climate on: waiting for the car…`, then `Climate on: success`, `failed`, `no answer from the car`, or `not sent (reason)`. Its `phase` attribute is `sending`, `waiting`, `success`, `failure`, `timeout` or `rejected`, and `finished` is when it ended. Between commands from Home Assistant it shows Honda's report of the latest command, including ones sent from the HondaLink app.
 
-Commands go through Honda's older GTC backend, as in the HondaLink app (see `docs/clarity-protocol.md`). Honda accepts the command right away; the car usually carries it out within a minute. The switches only change once the car reports that it has done it; meanwhile their `waiting_for_car` attribute is `true`, and the integration reads the dashboard every 10 seconds until the car reports back, for up to 3 minutes. Only one command runs at a time. When a command finishes, the integration fires a `hondalink_command_result` event with `command` (`refresh`, `climate_on`, `climate_off`, `charge_start` or `charge_stop`) and `result` (`success`, `failure` or `timeout`), for example to send a phone notification when the car reports failure.
+Commands go through Honda's older GTC backend, as in the HondaLink app (see `docs/clarity-protocol.md`). Honda accepts the command right away; the car usually carries it out within a minute. The switches only change once the car reports that it has done it; meanwhile their `waiting_for_car` attribute is `true`, and the integration reads the dashboard every 10 seconds until the car reports back, for up to 3 minutes. Only one command runs at a time. When a command finishes, the integration fires a `hondalink_command_result` event with `command` (`refresh`, `climate_on`, `climate_off`, `charge_start`, `charge_stop`, `charge_schedule` or `climate_schedule`) and `result` (`success`, `failure` or `timeout`), for example to send a phone notification when the car reports failure.
 
 The car decides whether a command can run. Remote climate needs the doors and hood closed and enough charge, and may be refused while charging on Level 1. If commands fail in the HondaLink app too, the problem is between Honda and the car: deactivating the vehicle in the HondaLink app and activating it again (with a new PIN) fixed this on a 2021 Clarity.
 
-Lock, engine and horn/lights entities are not created, as these vehicles do not support them. Charge and climate schedules are not supported yet. Honda stopped reporting fuel level, mileage, oil life and warning lamps for 2018-2021 Clarity vehicles in March 2026.
+Schedule times are shown in Home Assistant's time zone. Honda stores them in UTC, as the app does, so a schedule keeps its UTC time when daylight saving time starts or ends and moves by an hour locally; set it again afterwards if needed. The climate schedule time is the one the HondaLink app shows; the car stores it 30 minutes later. Charge schedule changes are confirmed by the car, like other commands; climate schedule changes are saved on Honda's server and confirmed by reading the schedule back.
+
+Lock, engine and horn/lights entities are not created, as these vehicles do not support them. Honda stopped reporting fuel level, mileage, oil life and warning lamps for 2018-2021 Clarity vehicles in March 2026.
 
 ## Options
 
@@ -170,7 +174,7 @@ It prints your vehicle's `TelematicsPlatform`, the HondaLink features enabled fo
 ## Known Limitations
 
 - Tested against a MY21 telematics HondaLink flow.
-- Clarity Plug-In Hybrid: charge and climate schedules are not supported yet. See [Clarity Plug-In Hybrid](#clarity-plug-in-hybrid).
+- Clarity Plug-In Hybrid: the climate schedule's days can be set to every day, weekdays or weekends from Home Assistant; other sets of days need the HondaLink app. See [Clarity Plug-In Hybrid](#clarity-plug-in-hybrid).
 - Support depends on the vehicle's `TelematicsPlatform`, not its model year; see the troubleshooting section above.
 - EV fields are exposed only when the Honda dashboard payload returns actual values.
 - Lock and unlock command behavior may vary by vehicle, subscription, market, or Honda API changes.

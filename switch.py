@@ -1,13 +1,14 @@
-"""Clarity remote climate and charging, as switches.
+"""Clarity controls as switches: remote climate, charging, and the two schedules.
 
-Each switch shows only what the car has reported (acStatus, chargeStatus), so it
-changes once the car has actually done it. While a command is on its way, the
-waiting_for_car attribute is true; the Last remote command sensor shows its
-progress.
+Each switch shows only what Honda reports, so it changes once the car (or, for
+the climate schedule, Honda's server) has actually done it. While a command is
+on its way, the waiting_for_car attribute is true; the Last remote command
+sensor shows its progress.
 """
 
 from __future__ import annotations
 
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from typing import Any
 
@@ -17,10 +18,12 @@ from homeassistant.core import HomeAssistant
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 
 from .api import (
+    CLARITY_CHARGE_SCHEDULE,
     CLARITY_CHARGE_START,
     CLARITY_CHARGE_STOP,
     CLARITY_CLIMATE_OFF,
     CLARITY_CLIMATE_ON,
+    CLARITY_CLIMATE_SCHEDULE,
 )
 from .const import DATA_COORDINATOR, DOMAIN
 from .coordinator import HondaLinkDataUpdateCoordinator
@@ -28,11 +31,20 @@ from .entity import HondaLinkEntity
 from .util import ev_value, status_body
 
 
+def _reported(key: str) -> Callable[[HondaLinkDataUpdateCoordinator], bool | None]:
+    def value(coordinator: HondaLinkDataUpdateCoordinator) -> bool | None:
+        reported = ev_value(status_body(coordinator.data or {}), key)
+        return None if reported is None else str(reported) == "1"
+
+    return value
+
+
 @dataclass(frozen=True, kw_only=True)
 class HondaLinkSwitchDescription(SwitchEntityDescription):
-    status_key: str
-    on_command: str
-    off_command: str
+    value_fn: Callable[[HondaLinkDataUpdateCoordinator], bool | None]
+    set_fn: Callable[[HondaLinkDataUpdateCoordinator, bool], Awaitable[None]]
+    # Commands that count as "this switch is waiting for the car".
+    commands: tuple[str, ...]
 
 
 SWITCHES: tuple[HondaLinkSwitchDescription, ...] = (
@@ -40,17 +52,33 @@ SWITCHES: tuple[HondaLinkSwitchDescription, ...] = (
         key="climate",
         translation_key="climate",
         icon="mdi:fan",
-        status_key="acStatus",
-        on_command=CLARITY_CLIMATE_ON,
-        off_command=CLARITY_CLIMATE_OFF,
+        value_fn=_reported("acStatus"),
+        set_fn=lambda c, on: c.async_clarity_command(CLARITY_CLIMATE_ON if on else CLARITY_CLIMATE_OFF),
+        commands=(CLARITY_CLIMATE_ON, CLARITY_CLIMATE_OFF),
     ),
     HondaLinkSwitchDescription(
         key="charging_control",
         translation_key="charging_control",
         icon="mdi:ev-station",
-        status_key="chargeStatus",
-        on_command=CLARITY_CHARGE_START,
-        off_command=CLARITY_CHARGE_STOP,
+        value_fn=_reported("chargeStatus"),
+        set_fn=lambda c, on: c.async_clarity_command(CLARITY_CHARGE_START if on else CLARITY_CHARGE_STOP),
+        commands=(CLARITY_CHARGE_START, CLARITY_CHARGE_STOP),
+    ),
+    HondaLinkSwitchDescription(
+        key="charge_schedule",
+        translation_key="charge_schedule",
+        icon="mdi:calendar-clock",
+        value_fn=lambda c: c.charge_schedule()["enabled"],
+        set_fn=lambda c, on: c.async_set_charge_schedule(enabled=on),
+        commands=(CLARITY_CHARGE_SCHEDULE,),
+    ),
+    HondaLinkSwitchDescription(
+        key="climate_schedule",
+        translation_key="climate_schedule",
+        icon="mdi:calendar-clock",
+        value_fn=lambda c: c.climate_schedule()["enabled"],
+        set_fn=lambda c, on: c.async_set_climate_schedule(enabled=on),
+        commands=(CLARITY_CLIMATE_SCHEDULE,),
     ),
 )
 
@@ -72,20 +100,14 @@ class HondaLinkSwitch(HondaLinkEntity, SwitchEntity):
 
     @property
     def is_on(self) -> bool | None:
-        value = ev_value(status_body(self.coordinator.data or {}), self.entity_description.status_key)
-        if value is None:
-            return None
-        return str(value) == "1"
+        return self.entity_description.value_fn(self.coordinator)
 
     @property
     def extra_state_attributes(self) -> dict[str, Any]:
-        pending = self.coordinator.pending_command
-        return {
-            "waiting_for_car": pending in (self.entity_description.on_command, self.entity_description.off_command),
-        }
+        return {"waiting_for_car": self.coordinator.pending_command in self.entity_description.commands}
 
     async def async_turn_on(self, **kwargs: Any) -> None:
-        await self.coordinator.async_clarity_command(self.entity_description.on_command)
+        await self.entity_description.set_fn(self.coordinator, True)
 
     async def async_turn_off(self, **kwargs: Any) -> None:
-        await self.coordinator.async_clarity_command(self.entity_description.off_command)
+        await self.entity_description.set_fn(self.coordinator, False)

@@ -59,6 +59,22 @@ and `coordinator.py`. The command names it waits for there are `VEHICLE_STATUS`,
 `STOP_AC`, `START_CHARGE` and `STOP_CHARGE`. After a stop, `plugStatus` reads `2` (plugged in,
 not charging); while charging it reads `1`.
 
+Schedules (from HondaLink 5.5.4, `dm/b` and `g30/b`; not yet confirmed on a car):
+
+- Charge schedule: RegisterRemoteList with `{"VIN": ..., "rmt_request": {"req_type": "charge_timer",
+  "set_charge_timer": {"current_timer_setting": "timer"|"off", "item_timer": {"start_time": "HHMM",
+  "end_time": "HHMM", "mode": "full"|"time"}}}}`. The car reports `SET_TIMER_ON` or `SET_TIMER_OFF` in
+  `commandStatusInfo`. Dashboard: `chargeStartTime1`, `chargeEndTime1`, `chargeMode1` (`0` = ends when
+  full), `currentTimerSetting` (`1` = on).
+- Climate schedule: `POST /api/GW/VinService/AconTimerSettingUpdate`, same form fields, with
+  `{"VIN": ..., "acon_timer_request": {"acon_current_timer_week": {"item_mon": "weekday"|"holiday", ...},
+  "acon_start_soc_condition": {"unit": "%", "valid": "on"|"off", "value": 100}, "item_holiday":
+  {"start_time": "HHMM", "valid": "off"}, "item_weekday": {"start_time": "HHMM", "valid": "on"|"off"}}}`.
+  The reply's `acon_timer_data.result_status` is `001`/`010` (accepted) or `020`/`030` (refused); the app
+  then re-reads `evStatus.acOnTimerInfo`.
+- Times are UTC `HHMM` (`9999` = not set). The app converts with the phone's time zone and today's date.
+  For the climate schedule it sends the chosen time plus 30 minutes, and shows the stored time minus 30.
+
 Used for Clarity remote commands. Since March 2026 its dashboard returns
 `causedBy: "No data is uploaded."` for this vehicle.
 

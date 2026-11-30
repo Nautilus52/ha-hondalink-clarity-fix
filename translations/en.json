@@ -92,7 +92,24 @@
     },
     "switch": {
       "climate": {"name": "Climate"},
-      "charging_control": {"name": "Charging"}
+      "charging_control": {"name": "Charging"},
+      "charge_schedule": {"name": "Charge schedule"},
+      "climate_schedule": {"name": "Climate schedule"}
+    },
+    "time": {
+      "charge_schedule_start": {"name": "Charge schedule start"},
+      "charge_schedule_end": {"name": "Charge schedule end"},
+      "climate_schedule_time": {"name": "Climate schedule time"}
+    },
+    "select": {
+      "charge_schedule_ends": {
+        "name": "Charge schedule ends",
+        "state": {"full": "When battery is full", "end_time": "At end time"}
+      },
+      "climate_schedule_days": {
+        "name": "Climate schedule days",
+        "state": {"every_day": "Every day", "weekdays": "Weekdays", "weekends": "Weekends", "custom": "Custom (set in the app)"}
+      }
     },
     "device_tracker": {
       "location": {"name": "Location"}

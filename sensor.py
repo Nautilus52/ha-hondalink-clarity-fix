@@ -76,6 +76,8 @@ _COMMAND_NAMES = {
     "STOP_AC": "Climate off",
     "START_CHARGE": "Start charging",
     "STOP_CHARGE": "Stop charging",
+    "SET_TIMER_ON": "Charge schedule on",
+    "SET_TIMER_OFF": "Charge schedule off",
 }
 
 
@@ -86,6 +88,8 @@ _HA_COMMAND_NAMES = {
     "climate_off": "Climate off",
     "charge_start": "Start charging",
     "charge_stop": "Stop charging",
+    "charge_schedule": "Charge schedule",
+    "climate_schedule": "Climate schedule",
 }
 
 _PHASE_TEXT = {

@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from datetime import datetime, timezone
+from datetime import date, datetime, time, timedelta, timezone, tzinfo
 from typing import Any
 
 
@@ -415,3 +415,107 @@ def any_light_on(body: dict[str, Any]) -> bool | None:
             if str(item.get("lightState")).upper() != "OFF":
                 return True
     return False if found else None
+
+
+# --- Clarity schedules -------------------------------------------------------
+# Times are stored in UTC as "HHMM"; "9999" means not set. The app shows them in
+# the phone's time zone, converting with today's date (com.honda.common.utils.d1).
+
+INVALID_SCHEDULE_TIME = "9999"
+# The car stores the climate schedule time 30 minutes after the time the app
+# shows and asks for (d1.u adds 30 minutes, d1.w subtracts them for display).
+CLIMATE_SCHEDULE_SHIFT = timedelta(minutes=-30)
+
+SCHEDULE_DAYS = ("mon", "tue", "wed", "thu", "fri", "sat", "sun")
+_DAY_FIELDS = {day: f"item{day.capitalize()}" for day in SCHEDULE_DAYS}
+
+
+def schedule_time_to_local(value: Any, tz: tzinfo, today: date, shift: timedelta = timedelta()) -> time | None:
+    """Stored "HHMM" (UTC) to local time of day, plus shift; None if not set."""
+    text = str(value or "").strip()
+    if len(text) != 4 or not text.isdigit() or text == INVALID_SCHEDULE_TIME:
+        return None
+    hour, minute = int(text[:2]), int(text[2:])
+    if hour > 23 or minute > 59:
+        return None
+    stored = datetime.combine(today, time(hour, minute), tzinfo=timezone.utc)
+    return (stored.astimezone(tz) + shift).time().replace(second=0, microsecond=0)
+
+
+def local_to_schedule_time(value: time, tz: tzinfo, today: date, shift: timedelta = timedelta()) -> str:
+    """Local time of day to stored "HHMM" (UTC); the inverse of schedule_time_to_local."""
+    local = datetime.combine(today, time(value.hour, value.minute), tzinfo=tz) - shift
+    return local.astimezone(timezone.utc).strftime("%H%M")
+
+
+def _raw_text(value: Any) -> str:
+    return str(value).strip() if value not in (None, "") else ""
+
+
+def charge_schedule(body: dict[str, Any], tz: tzinfo, today: date) -> dict[str, Any]:
+    """The Clarity's daily charge schedule from the EV dashboard (vehicleInfo)."""
+    start_raw = _raw_text(ev_value(body, "chargeStartTime1"))
+    end_raw = _raw_text(ev_value(body, "chargeEndTime1"))
+    setting = ev_value(body, "currentTimerSetting")
+    mode = ev_value(body, "chargeMode1")
+    return {
+        "enabled": None if setting is None else str(setting) == "1",
+        "start": schedule_time_to_local(start_raw, tz, today),
+        "end": schedule_time_to_local(end_raw, tz, today),
+        # chargeMode1 "0": charging ends when the battery is full; otherwise at the end time.
+        "ends_when_full": None if mode is None else str(mode) == "0",
+        "start_raw": start_raw,
+        "end_raw": end_raw,
+    }
+
+
+def _on(value: Any) -> bool:
+    return str(value or "").strip().lower() in ("on", "true", "1")
+
+
+def climate_schedule_info(body: dict[str, Any]) -> dict[str, Any]:
+    info = get_path(body, "evStatus.acOnTimerInfo")
+    return info if isinstance(info, dict) else {}
+
+
+def climate_schedule(body: dict[str, Any], tz: tzinfo, today: date) -> dict[str, Any]:
+    """The Clarity's climate schedule from the EV dashboard (evStatus.acOnTimerInfo).
+
+    The app uses one time ("weekday" program) and marks each chosen day "weekday".
+    """
+    info = climate_schedule_info(body)
+    weekday = info.get("itemWeekday") if isinstance(info.get("itemWeekday"), dict) else {}
+    week = info.get("acCurrentTimerWeek") if isinstance(info.get("acCurrentTimerWeek"), dict) else {}
+    soc = info.get("acOnStartSOC") if isinstance(info.get("acOnStartSOC"), dict) else {}
+    start_raw = _raw_text(weekday.get("startTime"))
+    return {
+        "available": bool(info),
+        "enabled": _on(weekday.get("valid")) if weekday else None,
+        "time": schedule_time_to_local(start_raw, tz, today, CLIMATE_SCHEDULE_SHIFT),
+        "start_raw": start_raw,
+        "days": {day: str(week.get(field) or "").lower() == "weekday" for day, field in _DAY_FIELDS.items()},
+        "soc": soc,
+    }
+
+
+def climate_schedule_request(
+    schedule: dict[str, Any], *, enabled: bool, start_raw: str, days: dict[str, bool]
+) -> dict[str, Any]:
+    """acon_timer_request as the app builds it (g30/b.u)."""
+    soc = schedule.get("soc") or {}
+    try:
+        soc_value = int(float(soc.get("value")))
+    except (TypeError, ValueError):
+        soc_value = 0
+    return {
+        "acon_current_timer_week": {
+            f"item_{day}": "weekday" if days.get(day) else "holiday" for day in SCHEDULE_DAYS
+        },
+        "acon_start_soc_condition": {
+            "unit": soc.get("unit") or "%",
+            "valid": "on" if _on(soc.get("valid")) else "off",
+            "value": soc_value,
+        },
+        "item_holiday": {"start_time": start_raw, "valid": "off"},
+        "item_weekday": {"start_time": start_raw, "valid": "on" if enabled else "off"},
+    }

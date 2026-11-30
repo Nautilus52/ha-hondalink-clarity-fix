@@ -55,6 +55,10 @@ CLARITY_CLIMATE_ON = "climate_on"
 CLARITY_CLIMATE_OFF = "climate_off"
 CLARITY_CHARGE_START = "charge_start"
 CLARITY_CHARGE_STOP = "charge_stop"
+# Settings changes. The charge schedule goes through RegisterRemoteList too
+# (req_type charge_timer); the climate schedule has its own endpoint.
+CLARITY_CHARGE_SCHEDULE = "charge_schedule"
+CLARITY_CLIMATE_SCHEDULE = "climate_schedule"
 
 # Name the dashboard's evStatus.commandStatusInfo.command uses for each one.
 CLARITY_COMMAND_STATUS_NAMES = {
@@ -72,9 +76,15 @@ _CLARITY_RESULT_INFO = {
     CLARITY_CLIMATE_OFF: "stop_acon_info",
     CLARITY_CHARGE_START: "start_charge_info",
     CLARITY_CHARGE_STOP: "stop_charge_info",
+    CLARITY_CHARGE_SCHEDULE: "charge_timer_info",
 }
 
-_GTC_FAILED_RESULT_STATUS = "200"
+# RegisterRemoteList result_status values the app treats as failures (dm/b.O0).
+_GTC_FAILED_RESULT_STATUSES = ("100", "101", "102", "200", "304")
+# AconTimerSettingUpdate: accepted, or refused (g30/b).
+_GTC_ACCEPTED_RESULT_STATUSES = ("001", "010")
+_GTC_REGISTER_REMOTE_LIST = "/api/GW/VinService/RegisterRemoteList"
+_GTC_ACON_TIMER_UPDATE = "/api/GW/VinService/AconTimerSettingUpdate"
 
 
 def clarity_requestdata(command: str, vin: str) -> dict[str, Any]:
@@ -497,7 +507,9 @@ class HondaLinkAPI:
             {"device": self._vin(), "pin": self._pin()},
         )
 
-    async def async_send_clarity_command(self, command: str) -> dict[str, Any]:
+    async def async_send_clarity_command(
+        self, command: str, requestdata: dict[str, Any] | None = None
+    ) -> dict[str, Any]:
         """Send a Clarity remote command; returns once Honda's server has accepted it.
 
         The car carries it out afterwards. Its result shows up in the EV
@@ -505,19 +517,9 @@ class HondaLinkAPI:
         Raises HondaLinkCommandError if the server refuses the command.
         """
         vin = self._vin()
-        requestdata = clarity_requestdata(command, vin)
-        async with self._gtc_lock:
-            await self.async_ensure_login()
-            try:
-                payload = await self._gtc_register_remote_list(vin, requestdata)
-            except HondaLinkAuthError as err:
-                if err.status != 401:
-                    raise
-                _LOGGER.debug("HondaLink rejected the saved token for a remote command; logging in again")
-                self.access_token = None
-                self.client_reg_key = None
-                await self.async_login()
-                payload = await self._gtc_register_remote_list(vin, requestdata)
+        if requestdata is None:
+            requestdata = clarity_requestdata(command, vin)
+        payload = await self._gtc_send(_GTC_REGISTER_REMOTE_LIST, vin, requestdata)
 
         rmt = payload.get("rmt_data") if isinstance(payload, dict) else None
         if not isinstance(rmt, dict):
@@ -529,11 +531,44 @@ class HondaLinkAPI:
             raise HondaLinkCommandError("The car isn't plugged in")
         if substatus == "running":
             raise HondaLinkCommandError("The car declined the command (it reported 'running')")
-        if not result_status or result_status == _GTC_FAILED_RESULT_STATUS:
+        if not result_status or result_status in _GTC_FAILED_RESULT_STATUSES:
             raise HondaLinkCommandError(f"HondaLink did not accept the command (result {result_status or 'missing'})")
         return rmt
 
-    async def _gtc_register_remote_list(self, vin: str, requestdata: dict[str, Any]) -> dict[str, Any]:
+    async def async_set_clarity_climate_schedule(self, acon_timer_request: dict[str, Any]) -> dict[str, Any]:
+        """Save the Clarity's climate schedule (AconTimerSettingUpdate).
+
+        Honda's server answers at once; the app then re-reads the dashboard's
+        evStatus.acOnTimerInfo to confirm, and so does the coordinator.
+        """
+        vin = self._vin()
+        payload = await self._gtc_send(
+            _GTC_ACON_TIMER_UPDATE, vin, {"VIN": vin, "acon_timer_request": acon_timer_request}
+        )
+        data = payload.get("acon_timer_data") if isinstance(payload, dict) else None
+        result_status = str(data.get("result_status") or "") if isinstance(data, dict) else ""
+        if result_status not in _GTC_ACCEPTED_RESULT_STATUSES:
+            raise HondaLinkCommandError(
+                f"HondaLink did not accept the climate schedule (result {result_status or 'missing'})"
+            )
+        return data
+
+    async def _gtc_send(self, path: str, vin: str, requestdata: dict[str, Any]) -> dict[str, Any]:
+        """Handshake and POST one GTC request, logging in again once if the token was rejected."""
+        async with self._gtc_lock:
+            await self.async_ensure_login()
+            try:
+                return await self._gtc_post(path, vin, requestdata)
+            except HondaLinkAuthError as err:
+                if err.status != 401:
+                    raise
+                _LOGGER.debug("HondaLink rejected the saved token for a remote command; logging in again")
+                self.access_token = None
+                self.client_reg_key = None
+                await self.async_login()
+                return await self._gtc_post(path, vin, requestdata)
+
+    async def _gtc_post(self, path: str, vin: str, requestdata: dict[str, Any]) -> dict[str, Any]:
         cookies = await self._gtc_handshake()
         headers = {
             "Accept": "application/json",
@@ -549,7 +584,7 @@ class HondaLinkAPI:
         form = {"requestdata": json.dumps(requestdata, separators=(",", ":")), "VIN": vin}
         return await self._send(
             "POST",
-            f"{GTC_BASE}/api/GW/VinService/RegisterRemoteList",
+            f"{GTC_BASE}{path}",
             headers=headers,
             data=form,
             cookies=cookies,

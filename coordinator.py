@@ -1,8 +1,9 @@
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
-from datetime import datetime, timedelta
+from datetime import datetime, time, timedelta
 import logging
 from typing import Any
 
@@ -14,7 +15,9 @@ from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, Upda
 from homeassistant.util import dt as dt_util
 
 from .api import (
+    CLARITY_CHARGE_SCHEDULE,
     CLARITY_CHARGE_START,
+    CLARITY_CLIMATE_SCHEDULE,
     CLARITY_COMMAND_STATUS_NAMES,
     CLARITY_REFRESH,
     HondaLinkAPI,
@@ -24,7 +27,17 @@ from .api import (
     telematics_platform,
 )
 from .const import CONF_SCAN_INTERVAL, CONF_VEHICLE_INFO, CONF_VIN, DEFAULT_SCAN_INTERVAL, DOMAIN
-from .util import ev_value, get_path, status_body
+from .util import (
+    CLIMATE_SCHEDULE_SHIFT,
+    SCHEDULE_DAYS,
+    charge_schedule as read_charge_schedule,
+    climate_schedule as read_climate_schedule,
+    climate_schedule_request,
+    ev_value,
+    get_path,
+    local_to_schedule_time,
+    status_body,
+)
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -156,8 +169,136 @@ class HondaLinkDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             self.command_report_at_finish = command_report(self.data)
         self.async_update_listeners()
 
+    # --- Clarity commands ---------------------------------------------------
+
     async def async_clarity_command(self, command: str) -> None:
         """Send a Clarity remote command, then follow the car's answer in the background."""
+
+        def prepare(body: dict[str, Any]) -> tuple[Callable[[], Awaitable[Any]], Callable[[dict[str, Any]], str | None]]:
+            if command == CLARITY_CHARGE_START and str(ev_value(body, "plugStatus") or "0") == "0":
+                raise HomeAssistantError("The car isn't plugged in")
+            check = self._car_result_check(CLARITY_COMMAND_STATUS_NAMES[command], ev_value(body, "updTime"))
+            return (lambda: self.api.async_send_clarity_command(command)), check
+
+        await self._async_run_command(command, prepare)
+
+    def charge_schedule(self) -> dict[str, Any]:
+        return read_charge_schedule(status_body(self.data or {}), dt_util.get_default_time_zone(), dt_util.now().date())
+
+    def climate_schedule(self) -> dict[str, Any]:
+        return read_climate_schedule(status_body(self.data or {}), dt_util.get_default_time_zone(), dt_util.now().date())
+
+    async def async_set_charge_schedule(
+        self,
+        *,
+        enabled: bool | None = None,
+        start: time | None = None,
+        end: time | None = None,
+        ends_when_full: bool | None = None,
+    ) -> None:
+        """Change the daily charge schedule; unchanged parts keep their current values."""
+
+        def prepare(body: dict[str, Any]):
+            tz, today = dt_util.get_default_time_zone(), dt_util.now().date()
+            current = read_charge_schedule(body, tz, today)
+            new_enabled = bool(current["enabled"]) if enabled is None else enabled
+            full = bool(current["ends_when_full"]) if ends_when_full is None else ends_when_full
+            start_raw = local_to_schedule_time(start, tz, today) if start else current["start_raw"]
+            end_raw = local_to_schedule_time(end, tz, today) if end else current["end_raw"]
+            new_start = start or current["start"]
+            new_end = end or current["end"]
+            if new_enabled and new_start is None:
+                raise HomeAssistantError("Set the charge schedule's start time first")
+            if new_enabled and not full and new_end is None:
+                raise HomeAssistantError("Set the charge schedule's end time first")
+            if not full and new_start is not None and new_start == new_end:
+                raise HomeAssistantError("The start and end times can't be the same")
+            requestdata = {
+                "VIN": self.vin,
+                "rmt_request": {
+                    "req_type": "charge_timer",
+                    "set_charge_timer": {
+                        "current_timer_setting": "timer" if new_enabled else "off",
+                        "item_timer": {"start_time": start_raw, "end_time": end_raw, "mode": "full" if full else "time"},
+                    },
+                },
+            }
+            # The car reports the change as SET_TIMER_ON or SET_TIMER_OFF (dm/b).
+            check = self._car_result_check(
+                "SET_TIMER_ON" if new_enabled else "SET_TIMER_OFF", ev_value(body, "updTime")
+            )
+            return (lambda: self.api.async_send_clarity_command(CLARITY_CHARGE_SCHEDULE, requestdata)), check
+
+        await self._async_run_command(CLARITY_CHARGE_SCHEDULE, prepare)
+
+    async def async_set_climate_schedule(
+        self,
+        *,
+        enabled: bool | None = None,
+        start: time | None = None,
+        days: dict[str, bool] | None = None,
+    ) -> None:
+        """Change the climate schedule (one time, chosen days); unchanged parts are kept."""
+
+        def prepare(body: dict[str, Any]):
+            tz, today = dt_util.get_default_time_zone(), dt_util.now().date()
+            current = read_climate_schedule(body, tz, today)
+            if not current["available"]:
+                raise HomeAssistantError("Honda hasn't reported a climate schedule for this car")
+            new_enabled = bool(current["enabled"]) if enabled is None else enabled
+            new_days = {**current["days"], **(days or {})}
+            start_raw = (
+                local_to_schedule_time(start, tz, today, CLIMATE_SCHEDULE_SHIFT) if start else current["start_raw"]
+            )
+            if new_enabled and (start or current["time"]) is None:
+                raise HomeAssistantError("Set the climate schedule's time first")
+            if new_enabled and not any(new_days.values()):
+                raise HomeAssistantError("Pick at least one day for the climate schedule")
+            request = climate_schedule_request(current, enabled=new_enabled, start_raw=start_raw, days=new_days)
+
+            def check(data: dict[str, Any]) -> str | None:
+                # Confirmed when the dashboard shows what was sent, as the app checks.
+                saved = read_climate_schedule(status_body(data), tz, today)
+                matches = saved["enabled"] == new_enabled and (
+                    not new_enabled
+                    or (saved["start_raw"] == start_raw and all(saved["days"][d] == bool(new_days[d]) for d in SCHEDULE_DAYS))
+                )
+                return "success" if matches else None
+
+            return (lambda: self.api.async_set_clarity_climate_schedule(request)), check
+
+        await self._async_run_command(CLARITY_CLIMATE_SCHEDULE, prepare)
+
+    def _car_result_check(self, status_name: str, updated_before: Any) -> Callable[[dict[str, Any]], str | None]:
+        """Result of a command as the car reports it in evStatus.commandStatusInfo."""
+        seen_running = False
+
+        def check(data: dict[str, Any]) -> str | None:
+            nonlocal seen_running
+            body = status_body(data)
+            info = get_path(body, "evStatus.commandStatusInfo")
+            if not isinstance(info, dict) or info.get("command") != status_name:
+                return None
+            state = str(info.get("remoteControlResult") or "").lower()
+            if state == "running":
+                seen_running = True
+                return None
+            # A finished result only counts once it belongs to this command, not
+            # an earlier one of the same kind: it was running, or the car reported in.
+            if state in ("success", "failure") and (seen_running or ev_value(body, "updTime") != updated_before):
+                return state
+            return None
+
+        return check
+
+    async def _async_run_command(self, command: str, prepare) -> None:
+        """Send one Clarity command and follow it; prepare(body) returns (send, check).
+
+        prepare runs on a fresh copy of Honda's data and may raise
+        HomeAssistantError to refuse (e.g. not plugged in). send() returns when
+        Honda's server has accepted the command; check(data) then returns
+        "success" or "failure" once the dashboard shows the outcome.
+        """
         if not self.ev_dashboard:
             raise HomeAssistantError("This command is only available for the Clarity")
         if self.pending_command is not None:
@@ -171,11 +312,8 @@ class HondaLinkDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 self.async_set_updated_data(await self.api.async_get_dashboard_latest(self.vin))
             except (HondaLinkError, aiohttp.ClientError, TimeoutError) as err:
                 _LOGGER.debug("Dashboard read before %s failed: %s", command, err)
-            body = status_body(self.data or {})
-            if command == CLARITY_CHARGE_START and str(ev_value(body, "plugStatus") or "0") == "0":
-                raise HomeAssistantError("The car isn't plugged in")
-            updated_before = ev_value(body, "updTime")
-            await self.api.async_send_clarity_command(command)
+            send, check = prepare(status_body(self.data or {}))
+            await send()
         except BaseException as err:
             # Whatever went wrong, the command is not pending any more.
             if isinstance(err, (HondaLinkError, HomeAssistantError)):
@@ -193,14 +331,12 @@ class HondaLinkDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self._async_set_phase(PHASE_WAITING)
         self.entry.async_create_background_task(
             self.hass,
-            self._async_follow_command(command, updated_before),
+            self._async_follow_command(command, check),
             f"{DOMAIN} {command} {self.vin[-6:]}",
         )
 
-    async def _async_follow_command(self, command: str, updated_before: Any) -> None:
-        expected = CLARITY_COMMAND_STATUS_NAMES[command]
-        result = "timeout"
-        seen_running = False
+    async def _async_follow_command(self, command: str, check: Callable[[dict[str, Any]], str | None]) -> None:
+        result = PHASE_TIMEOUT
         try:
             for _ in range(COMMAND_POLL_LIMIT):
                 await asyncio.sleep(COMMAND_POLL_INTERVAL)
@@ -210,27 +346,17 @@ class HondaLinkDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                     _LOGGER.debug("Dashboard read while waiting for %s failed: %s", command, err)
                     continue
                 self.async_set_updated_data(data)
-                body = status_body(data)
-                info = get_path(body, "evStatus.commandStatusInfo")
-                if not isinstance(info, dict) or info.get("command") != expected:
-                    continue
-                state = str(info.get("remoteControlResult") or "").lower()
-                if state == "running":
-                    seen_running = True
-                # A finished result only counts once it belongs to this command, not
-                # an earlier one of the same kind: it was running, or the car reported in.
-                elif state in ("success", "failure") and (
-                    seen_running or ev_value(body, "updTime") != updated_before
-                ):
-                    result = state
+                outcome = check(data)
+                if outcome is not None:
+                    result = outcome
                     break
         finally:
             # Also on unload (cancelled): the command is no longer being followed.
             self._async_set_phase(result)
-        if result == "failure":
+        if result == PHASE_FAILURE:
             _LOGGER.warning("The car reported that the %s command failed", command)
-        elif result == "timeout":
-            _LOGGER.warning("The car did not answer the %s command within %s seconds", command, COMMAND_POLL_INTERVAL * COMMAND_POLL_LIMIT)
+        elif result == PHASE_TIMEOUT:
+            _LOGGER.warning("No confirmation of the %s command within %s seconds", command, COMMAND_POLL_INTERVAL * COMMAND_POLL_LIMIT)
         self.hass.bus.async_fire(
             EVENT_COMMAND_RESULT,
             {"entry_id": self.entry.entry_id, "command": command, "result": result},
