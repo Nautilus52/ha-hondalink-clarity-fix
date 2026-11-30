@@ -318,6 +318,11 @@ class HondaLinkDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             # Whatever went wrong, the command is not pending any more.
             if isinstance(err, (HondaLinkError, HomeAssistantError)):
                 message = str(err)
+            elif isinstance(err, aiohttp.ClientConnectorDNSError):
+                message = (
+                    f"Home Assistant could not look up {err.host} (DNS), even after trying again. "
+                    "Check Home Assistant's network and DNS settings"
+                )
             elif isinstance(err, (aiohttp.ClientError, TimeoutError)):
                 message = f"Could not reach HondaLink: {err}"
             else:

@@ -48,6 +48,26 @@ from .const import (
 
 _LOGGER = logging.getLogger(__name__)
 
+# Waits (seconds) before trying again when a connection could not be opened at
+# all, for example because the DNS lookup failed. Nothing was sent, so trying
+# again can't repeat a command.
+CONNECT_RETRY_DELAYS = (5, 15)
+
+
+async def retry_unsent(call, delays: tuple[float, ...] = CONNECT_RETRY_DELAYS):
+    """Await call(), again after each delay while the connection can't be opened."""
+    for delay in (*delays, None):
+        try:
+            return await call()
+        except aiohttp.ClientSSLError:
+            raise  # a certificate problem won't go away by itself
+        except aiohttp.ClientConnectorError as err:
+            if delay is None:
+                raise
+            _LOGGER.debug("Could not connect to %s (%s); trying again in %s s", err.host, err, delay)
+            await asyncio.sleep(delay)
+    raise AssertionError("unreachable")
+
 # Clarity remote commands, sent through the GTC backend's RegisterRemoteList.
 # requestdata as the app builds it (mb0/e.F, hj/b.T1); confirmed on a 2021 Clarity.
 CLARITY_REFRESH = "refresh"
@@ -558,7 +578,7 @@ class HondaLinkAPI:
         async with self._gtc_lock:
             await self.async_ensure_login()
             try:
-                return await self._gtc_post(path, vin, requestdata)
+                return await retry_unsent(lambda: self._gtc_post(path, vin, requestdata))
             except HondaLinkAuthError as err:
                 if err.status != 401:
                     raise
@@ -566,7 +586,7 @@ class HondaLinkAPI:
                 self.access_token = None
                 self.client_reg_key = None
                 await self.async_login()
-                return await self._gtc_post(path, vin, requestdata)
+                return await retry_unsent(lambda: self._gtc_post(path, vin, requestdata))
 
     async def _gtc_post(self, path: str, vin: str, requestdata: dict[str, Any]) -> dict[str, Any]:
         cookies = await self._gtc_handshake()
