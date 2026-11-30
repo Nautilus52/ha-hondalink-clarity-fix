@@ -1,8 +1,9 @@
 """Clarity remote climate and charging, as switches.
 
-Each switch shows what the car last reported (acStatus, chargeStatus). While a
-command is on its way to the car, it shows the requested state instead; if the
-car then reports failure, it falls back to the reported state.
+Each switch shows only what the car has reported (acStatus, chargeStatus), so it
+changes once the car has actually done it. While a command is on its way, the
+waiting_for_car attribute is true; the Last remote command sensor shows its
+progress.
 """
 
 from __future__ import annotations
@@ -71,11 +72,6 @@ class HondaLinkSwitch(HondaLinkEntity, SwitchEntity):
 
     @property
     def is_on(self) -> bool | None:
-        pending = self.coordinator.pending_command
-        if pending == self.entity_description.on_command:
-            return True
-        if pending == self.entity_description.off_command:
-            return False
         value = ev_value(status_body(self.coordinator.data or {}), self.entity_description.status_key)
         if value is None:
             return None

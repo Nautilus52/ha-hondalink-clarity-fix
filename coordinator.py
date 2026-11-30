@@ -1,7 +1,8 @@
 from __future__ import annotations
 
 import asyncio
-from datetime import timedelta
+from dataclasses import dataclass
+from datetime import datetime, timedelta
 import logging
 from typing import Any
 
@@ -10,6 +11,7 @@ from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.exceptions import ConfigEntryError, HomeAssistantError
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
+from homeassistant.util import dt as dt_util
 
 from .api import (
     CLARITY_CHARGE_START,
@@ -34,6 +36,32 @@ COMMAND_POLL_LIMIT = 18
 # Fired when a Clarity command finishes: data entry_id, command, result
 # (success, failure or timeout). Useful for phone notifications.
 EVENT_COMMAND_RESULT = f"{DOMAIN}_command_result"
+
+# Phases of a Clarity command sent from Home Assistant.
+PHASE_SENDING = "sending"  # on its way to Honda's server
+PHASE_WAITING = "waiting"  # accepted by Honda, waiting for the car's answer
+PHASE_SUCCESS = "success"
+PHASE_FAILURE = "failure"  # the car reported failure
+PHASE_TIMEOUT = "timeout"  # the car did not answer
+PHASE_REJECTED = "rejected"  # not sent, or refused by Honda's server
+ACTIVE_PHASES = (PHASE_SENDING, PHASE_WAITING)
+
+
+@dataclass
+class CommandProgress:
+    command: str
+    phase: str
+    started: datetime
+    finished: datetime | None = None
+    message: str | None = None
+
+
+def command_report(data: dict[str, Any] | None) -> tuple[Any, Any]:
+    """Honda's evStatus.commandStatusInfo as (command, remoteControlResult)."""
+    info = get_path(status_body(data or {}), "evStatus.commandStatusInfo")
+    if not isinstance(info, dict):
+        return None, None
+    return info.get("command"), info.get("remoteControlResult")
 
 
 def unsupported_vehicle_message(vehicle_info: dict[str, Any] | None) -> str:
@@ -61,8 +89,10 @@ class HondaLinkDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self.entry = entry
         self.vin = entry.data[CONF_VIN]
         self.vehicle_info: dict[str, Any] = entry.data.get(CONF_VEHICLE_INFO) or {}
-        # Clarity command sent and not yet answered by the car (one at a time).
-        self.pending_command: str | None = None
+        # Last Clarity command sent from Home Assistant, and Honda's report of the
+        # latest command when it finished (to notice later commands from the app).
+        self.command_progress: CommandProgress | None = None
+        self.command_report_at_finish: tuple[Any, Any] | None = None
         interval = int(entry.options.get(CONF_SCAN_INTERVAL, DEFAULT_SCAN_INTERVAL))
         super().__init__(
             hass,
@@ -108,13 +138,31 @@ class HondaLinkDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             _LOGGER.warning("HondaLink live dashboard refresh request failed: %s", err)
         await self.async_refresh()
 
+    @property
+    def pending_command(self) -> str | None:
+        """Clarity command on its way to the car, if any (one at a time)."""
+        progress = self.command_progress
+        return progress.command if progress and progress.phase in ACTIVE_PHASES else None
+
+    @callback
+    def _async_set_phase(self, phase: str, message: str | None = None) -> None:
+        progress = self.command_progress
+        if progress is None:
+            return
+        progress.phase = phase
+        progress.message = message
+        if phase not in ACTIVE_PHASES:
+            progress.finished = dt_util.utcnow()
+            self.command_report_at_finish = command_report(self.data)
+        self.async_update_listeners()
+
     async def async_clarity_command(self, command: str) -> None:
         """Send a Clarity remote command, then follow the car's answer in the background."""
         if not self.ev_dashboard:
             raise HomeAssistantError("This command is only available for the Clarity")
         if self.pending_command is not None:
             raise HomeAssistantError("Still waiting for the car to answer the previous command")
-        self.pending_command = command
+        self.command_progress = CommandProgress(command, PHASE_SENDING, dt_util.utcnow())
         self.async_update_listeners()
         try:
             # Start from Honda's current copy, so an older result of the same
@@ -130,13 +178,19 @@ class HondaLinkDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             await self.api.async_send_clarity_command(command)
         except BaseException as err:
             # Whatever went wrong, the command is not pending any more.
-            self.pending_command = None
-            self.async_update_listeners()
-            if isinstance(err, HondaLinkError):
-                raise HomeAssistantError(str(err)) from err
-            if isinstance(err, (aiohttp.ClientError, TimeoutError)):
-                raise HomeAssistantError(f"Could not reach HondaLink: {err}") from err
+            if isinstance(err, (HondaLinkError, HomeAssistantError)):
+                message = str(err)
+            elif isinstance(err, (aiohttp.ClientError, TimeoutError)):
+                message = f"Could not reach HondaLink: {err}"
+            else:
+                message = "Not sent"
+            self._async_set_phase(PHASE_REJECTED, message)
+            if isinstance(err, HomeAssistantError):
+                raise
+            if isinstance(err, (HondaLinkError, aiohttp.ClientError, TimeoutError)):
+                raise HomeAssistantError(message) from err
             raise
+        self._async_set_phase(PHASE_WAITING)
         self.entry.async_create_background_task(
             self.hass,
             self._async_follow_command(command, updated_before),
@@ -171,8 +225,8 @@ class HondaLinkDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                     result = state
                     break
         finally:
-            self.pending_command = None
-            self.async_update_listeners()
+            # Also on unload (cancelled): the command is no longer being followed.
+            self._async_set_phase(result)
         if result == "failure":
             _LOGGER.warning("The car reported that the %s command failed", command)
         elif result == "timeout":

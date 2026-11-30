@@ -5,11 +5,21 @@ from typing import Any, Callable
 
 from homeassistant.components.sensor import SensorDeviceClass, SensorEntity, SensorEntityDescription, SensorStateClass
 from homeassistant.config_entries import ConfigEntry
-from homeassistant.const import PERCENTAGE, EntityCategory, UnitOfLength, UnitOfPressure, UnitOfSpeed, UnitOfTemperature
+from homeassistant.const import PERCENTAGE, UnitOfLength, UnitOfPressure, UnitOfSpeed, UnitOfTemperature
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 
 from .const import DATA_COORDINATOR, DOMAIN
+from .coordinator import (
+    ACTIVE_PHASES,
+    PHASE_FAILURE,
+    PHASE_REJECTED,
+    PHASE_SENDING,
+    PHASE_SUCCESS,
+    PHASE_TIMEOUT,
+    PHASE_WAITING,
+    command_report,
+)
 from .entity import HondaLinkEntity
 from .util import (
     ev_info,
@@ -67,6 +77,26 @@ _COMMAND_NAMES = {
     "START_CHARGE": "Start charging",
     "STOP_CHARGE": "Stop charging",
 }
+
+
+# Commands sent from Home Assistant (coordinator keys), as named for people.
+_HA_COMMAND_NAMES = {
+    "refresh": "Refresh",
+    "climate_on": "Climate on",
+    "climate_off": "Climate off",
+    "charge_start": "Start charging",
+    "charge_stop": "Stop charging",
+}
+
+_PHASE_TEXT = {
+    PHASE_SENDING: "sending to Honda…",
+    PHASE_WAITING: "waiting for the car…",
+    PHASE_SUCCESS: "success",
+    PHASE_FAILURE: "failed",
+    PHASE_TIMEOUT: "no answer from the car",
+}
+
+_MAX_STATE_LENGTH = 200
 
 
 def _command_status(body: dict[str, Any]) -> dict[str, Any]:
@@ -250,18 +280,15 @@ SENSORS: tuple[HondaLinkSensorDescription, ...] = (
         unit_fn=_ev_temperature_unit("extTemp"),
         value_fn=lambda body: to_float(ev_value(body, "extTemp")),
     ),
+    # Shown by HondaLinkCommandSensor: a command's progress while Home Assistant
+    # follows it, otherwise Honda's report of the latest command (also from the app).
     HondaLinkSensorDescription(
         key="remote_command",
         translation_key="remote_command",
         icon="mdi:remote",
-        entity_category=EntityCategory.DIAGNOSTIC,
         ev_only=True,
         exists_fn=lambda body: True,
         value_fn=_last_command,
-        attr_fn=lambda body: {
-            "command": _command_status(body).get("command"),
-            "result": _command_status(body).get("remoteControlResult"),
-        },
     ),
 )
 
@@ -281,7 +308,9 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry, async_add_e
     coordinator = hass.data[DOMAIN][entry.entry_id][DATA_COORDINATOR]
     body = status_body(coordinator.data or {})
     async_add_entities(
-        HondaLinkSensor(coordinator, entry, description)
+        (HondaLinkCommandSensor if description.key == "remote_command" else HondaLinkSensor)(
+            coordinator, entry, description
+        )
         for description in SENSORS
         if _should_create(description, coordinator.ev_dashboard, body)
     )
@@ -311,3 +340,49 @@ class HondaLinkSensor(HondaLinkEntity, SensorEntity):
         if self.entity_description.attr_fn is None:
             return None
         return self.entity_description.attr_fn(status_body(self.coordinator.data or {}))
+
+
+class HondaLinkCommandSensor(HondaLinkSensor):
+    """Progress of the last Clarity command, e.g. "Climate on: waiting for the car…"."""
+
+    def _progress(self):
+        progress = self.coordinator.command_progress
+        if progress is None:
+            return None
+        if progress.phase in ACTIVE_PHASES:
+            return progress
+        # Finished: keep showing it until Honda reports a newer command (from the app).
+        if self.coordinator.command_report_at_finish == command_report(self.coordinator.data):
+            return progress
+        return None
+
+    @property
+    def native_value(self) -> Any:
+        progress = self._progress()
+        if progress is None:
+            return _last_command(status_body(self.coordinator.data or {}))
+        name = _HA_COMMAND_NAMES.get(progress.command, progress.command)
+        if progress.phase == PHASE_REJECTED:
+            text = f"{name}: not sent ({progress.message})" if progress.message else f"{name}: not sent"
+        else:
+            text = f"{name}: {_PHASE_TEXT.get(progress.phase, progress.phase)}"
+        return text if len(text) <= _MAX_STATE_LENGTH else text[: _MAX_STATE_LENGTH - 1] + "…"
+
+    @property
+    def extra_state_attributes(self) -> dict[str, Any]:
+        honda_command, honda_result = command_report(self.coordinator.data)
+        attributes: dict[str, Any] = {"honda_command": honda_command, "honda_result": honda_result}
+        progress = self._progress()
+        if progress is None:
+            attributes.update(source="hondalink", command=honda_command, phase=None, started=None, finished=None, message=None)
+        else:
+            attributes.update(
+                source="home_assistant",
+                command=progress.command,
+                phase=progress.phase,
+                started=progress.started.isoformat(),
+                finished=progress.finished.isoformat() if progress.finished else None,
+                message=progress.message,
+            )
+        return attributes
+
