@@ -63,7 +63,8 @@
       "gas_range": {"name": "Gas range"},
       "total_range": {"name": "Total range"},
       "cabin_temperature": {"name": "Cabin temperature"},
-      "outside_temperature": {"name": "Outside temperature"}
+      "outside_temperature": {"name": "Outside temperature"},
+      "remote_command": {"name": "Last remote command"}
     },
     "binary_sensor": {
       "any_door_open": {"name": "Any door open"},
@@ -88,6 +89,10 @@
     },
     "lock": {
       "doors": {"name": "Doors"}
+    },
+    "switch": {
+      "climate": {"name": "Climate"},
+      "charging_control": {"name": "Charging"}
     },
     "device_tracker": {
       "location": {"name": "Location"}

@@ -1,15 +1,20 @@
 from __future__ import annotations
 
+import asyncio
 from datetime import timedelta
 import logging
 from typing import Any
 
+import aiohttp
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.exceptions import ConfigEntryError, HomeAssistantError
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
 
 from .api import (
+    CLARITY_CHARGE_START,
+    CLARITY_COMMAND_STATUS_NAMES,
+    CLARITY_REFRESH,
     HondaLinkAPI,
     HondaLinkCommandError,
     HondaLinkError,
@@ -17,8 +22,18 @@ from .api import (
     telematics_platform,
 )
 from .const import CONF_SCAN_INTERVAL, CONF_VEHICLE_INFO, CONF_VIN, DEFAULT_SCAN_INTERVAL, DOMAIN
+from .util import ev_value, get_path, status_body
 
 _LOGGER = logging.getLogger(__name__)
+
+# After Honda accepts a Clarity command, read the dashboard this often (seconds,
+# as the app does) until the car reports success or failure: about 3 minutes.
+COMMAND_POLL_INTERVAL = 10
+COMMAND_POLL_LIMIT = 18
+
+# Fired when a Clarity command finishes: data entry_id, command, result
+# (success, failure or timeout). Useful for phone notifications.
+EVENT_COMMAND_RESULT = f"{DOMAIN}_command_result"
 
 
 def unsupported_vehicle_message(vehicle_info: dict[str, Any] | None) -> str:
@@ -46,6 +61,8 @@ class HondaLinkDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self.entry = entry
         self.vin = entry.data[CONF_VIN]
         self.vehicle_info: dict[str, Any] = entry.data.get(CONF_VEHICLE_INFO) or {}
+        # Clarity command sent and not yet answered by the car (one at a time).
+        self.pending_command: str | None = None
         interval = int(entry.options.get(CONF_SCAN_INTERVAL, DEFAULT_SCAN_INTERVAL))
         super().__init__(
             hass,
@@ -80,9 +97,8 @@ class HondaLinkDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
 
     async def async_force_refresh(self) -> None:
         if self.ev_dashboard:
-            # The app asks a Clarity for fresh data through the older GTC backend
-            # (RegisterRemoteList), which is not implemented yet. Re-read instead.
-            await self.async_refresh()
+            # Ask the car itself for fresh data and its location (the app's Find My Car).
+            await self.async_clarity_command(CLARITY_REFRESH)
             return
         try:
             await self.api.async_request_dashboard_update(self.vin)
@@ -91,6 +107,80 @@ class HondaLinkDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         except HondaLinkError as err:
             _LOGGER.warning("HondaLink live dashboard refresh request failed: %s", err)
         await self.async_refresh()
+
+    async def async_clarity_command(self, command: str) -> None:
+        """Send a Clarity remote command, then follow the car's answer in the background."""
+        if not self.ev_dashboard:
+            raise HomeAssistantError("This command is only available for the Clarity")
+        if self.pending_command is not None:
+            raise HomeAssistantError("Still waiting for the car to answer the previous command")
+        self.pending_command = command
+        self.async_update_listeners()
+        try:
+            # Start from Honda's current copy, so an older result of the same
+            # command can't be mistaken for this one's.
+            try:
+                self.async_set_updated_data(await self.api.async_get_dashboard_latest(self.vin))
+            except (HondaLinkError, aiohttp.ClientError, TimeoutError) as err:
+                _LOGGER.debug("Dashboard read before %s failed: %s", command, err)
+            body = status_body(self.data or {})
+            if command == CLARITY_CHARGE_START and str(ev_value(body, "plugStatus") or "0") == "0":
+                raise HomeAssistantError("The car isn't plugged in")
+            updated_before = ev_value(body, "updTime")
+            await self.api.async_send_clarity_command(command)
+        except BaseException as err:
+            # Whatever went wrong, the command is not pending any more.
+            self.pending_command = None
+            self.async_update_listeners()
+            if isinstance(err, HondaLinkError):
+                raise HomeAssistantError(str(err)) from err
+            if isinstance(err, (aiohttp.ClientError, TimeoutError)):
+                raise HomeAssistantError(f"Could not reach HondaLink: {err}") from err
+            raise
+        self.entry.async_create_background_task(
+            self.hass,
+            self._async_follow_command(command, updated_before),
+            f"{DOMAIN} {command} {self.vin[-6:]}",
+        )
+
+    async def _async_follow_command(self, command: str, updated_before: Any) -> None:
+        expected = CLARITY_COMMAND_STATUS_NAMES[command]
+        result = "timeout"
+        seen_running = False
+        try:
+            for _ in range(COMMAND_POLL_LIMIT):
+                await asyncio.sleep(COMMAND_POLL_INTERVAL)
+                try:
+                    data = await self.api.async_get_dashboard_latest(self.vin)
+                except (HondaLinkError, aiohttp.ClientError, TimeoutError) as err:
+                    _LOGGER.debug("Dashboard read while waiting for %s failed: %s", command, err)
+                    continue
+                self.async_set_updated_data(data)
+                body = status_body(data)
+                info = get_path(body, "evStatus.commandStatusInfo")
+                if not isinstance(info, dict) or info.get("command") != expected:
+                    continue
+                state = str(info.get("remoteControlResult") or "").lower()
+                if state == "running":
+                    seen_running = True
+                # A finished result only counts once it belongs to this command, not
+                # an earlier one of the same kind: it was running, or the car reported in.
+                elif state in ("success", "failure") and (
+                    seen_running or ev_value(body, "updTime") != updated_before
+                ):
+                    result = state
+                    break
+        finally:
+            self.pending_command = None
+            self.async_update_listeners()
+        if result == "failure":
+            _LOGGER.warning("The car reported that the %s command failed", command)
+        elif result == "timeout":
+            _LOGGER.warning("The car did not answer the %s command within %s seconds", command, COMMAND_POLL_INTERVAL * COMMAND_POLL_LIMIT)
+        self.hass.bus.async_fire(
+            EVENT_COMMAND_RESULT,
+            {"entry_id": self.entry.entry_id, "command": command, "result": result},
+        )
 
     async def async_start_engine(self) -> None:
         await self._run_command(self.api.async_start_engine)

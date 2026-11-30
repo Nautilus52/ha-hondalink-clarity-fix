@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import logging
 import time
@@ -34,6 +35,9 @@ from .const import (
     DEFAULT_UNLOCK_COMMAND,
     DEVICE_DESCRIPTION,
     EV_DASHBOARD_PLATFORMS,
+    GTC_APP_VERSION,
+    GTC_BASE,
+    GTC_SERVICE_KEY_SALT,
     HONDALINK_BUSINESS_ID,
     HONDALINK_SYSTEM_ID,
     HONDA_HEADER_VERSION,
@@ -43,6 +47,53 @@ from .const import (
 )
 
 _LOGGER = logging.getLogger(__name__)
+
+# Clarity remote commands, sent through the GTC backend's RegisterRemoteList.
+# requestdata as the app builds it (mb0/e.F, hj/b.T1); confirmed on a 2021 Clarity.
+CLARITY_REFRESH = "refresh"
+CLARITY_CLIMATE_ON = "climate_on"
+CLARITY_CLIMATE_OFF = "climate_off"
+CLARITY_CHARGE_START = "charge_start"
+CLARITY_CHARGE_STOP = "charge_stop"
+
+# Name the dashboard's evStatus.commandStatusInfo.command uses for each one.
+CLARITY_COMMAND_STATUS_NAMES = {
+    CLARITY_REFRESH: "VEHICLE_STATUS",
+    CLARITY_CLIMATE_ON: "START_AC",
+    CLARITY_CLIMATE_OFF: "STOP_AC",
+    CLARITY_CHARGE_START: "START_CHARGE",
+    CLARITY_CHARGE_STOP: "STOP_CHARGE",
+}
+
+# Block of the RegisterRemoteList reply that carries result_substatus.
+_CLARITY_RESULT_INFO = {
+    CLARITY_REFRESH: "status_update_info",
+    CLARITY_CLIMATE_ON: "start_acon_info",
+    CLARITY_CLIMATE_OFF: "stop_acon_info",
+    CLARITY_CHARGE_START: "start_charge_info",
+    CLARITY_CHARGE_STOP: "stop_charge_info",
+}
+
+_GTC_FAILED_RESULT_STATUS = "200"
+
+
+def clarity_requestdata(command: str, vin: str) -> dict[str, Any]:
+    """requestdata for a Clarity remote command. Refresh is the app's Find My Car request."""
+    if command == CLARITY_REFRESH:
+        return {"rmt_request": {"req_type": "status_update", "set_notice": {"delivery": "on"}}}
+    if command == CLARITY_CLIMATE_ON:
+        return {"VIN": vin, "rmt_request": {"req_type": "start_acon", "set_start_acon": {"acon_type": "force"}}}
+    req_type = {
+        CLARITY_CLIMATE_OFF: "stop_acon",
+        CLARITY_CHARGE_START: "start_charge",
+        CLARITY_CHARGE_STOP: "stop_charge",
+    }[command]
+    return {"VIN": vin, "rmt_request": {"req_type": req_type}}
+
+
+def gtc_service_key(now: datetime | None = None) -> str:
+    day = (now or datetime.now(timezone.utc)).astimezone(timezone.utc).strftime("%Y%m%d")
+    return hashlib.sha256((GTC_SERVICE_KEY_SALT + day).encode()).hexdigest()
 
 _DYNAMIC_BACKEND_ERROR_CODE = "0x01130009"
 _INVALID_SCOPE_ERROR_CODE = "0001-01-1150"
@@ -195,6 +246,8 @@ class HondaLinkAPI:
         # Which /CIG/dbd/latest request this vehicle answers; None until known.
         self.dashboard_mode: str | None = None
         self.set_telematics_platform(telematics_platform)
+        # One Clarity command at a time: each needs its own GTC session cookies.
+        self._gtc_lock = asyncio.Lock()
 
     def set_telematics_platform(self, platform: str | None) -> None:
         self.telematics_platform = (platform or "").strip() or None
@@ -444,6 +497,84 @@ class HondaLinkAPI:
             {"device": self._vin(), "pin": self._pin()},
         )
 
+    async def async_send_clarity_command(self, command: str) -> dict[str, Any]:
+        """Send a Clarity remote command; returns once Honda's server has accepted it.
+
+        The car carries it out afterwards. Its result shows up in the EV
+        dashboard's evStatus.commandStatusInfo, which the coordinator polls.
+        Raises HondaLinkCommandError if the server refuses the command.
+        """
+        vin = self._vin()
+        requestdata = clarity_requestdata(command, vin)
+        async with self._gtc_lock:
+            await self.async_ensure_login()
+            try:
+                payload = await self._gtc_register_remote_list(vin, requestdata)
+            except HondaLinkAuthError as err:
+                if err.status != 401:
+                    raise
+                _LOGGER.debug("HondaLink rejected the saved token for a remote command; logging in again")
+                self.access_token = None
+                self.client_reg_key = None
+                await self.async_login()
+                payload = await self._gtc_register_remote_list(vin, requestdata)
+
+        rmt = payload.get("rmt_data") if isinstance(payload, dict) else None
+        if not isinstance(rmt, dict):
+            raise HondaLinkCommandError(f"Unexpected reply to the remote command: {_redact_payload(payload)}")
+        result_status = str(rmt.get("result_status") or "")
+        info = rmt.get(_CLARITY_RESULT_INFO[command])
+        substatus = str(info.get("result_substatus") or "") if isinstance(info, dict) else ""
+        if substatus == "plug_out":
+            raise HondaLinkCommandError("The car isn't plugged in")
+        if substatus == "running":
+            raise HondaLinkCommandError("The car declined the command (it reported 'running')")
+        if not result_status or result_status == _GTC_FAILED_RESULT_STATUS:
+            raise HondaLinkCommandError(f"HondaLink did not accept the command (result {result_status or 'missing'})")
+        return rmt
+
+    async def _gtc_register_remote_list(self, vin: str, requestdata: dict[str, Any]) -> dict[str, Any]:
+        cookies = await self._gtc_handshake()
+        headers = {
+            "Accept": "application/json",
+            "Content-Type": "application/x-www-form-urlencoded",
+            "User-Agent": APP_USER_AGENT,
+            "X-App-Id": "com.honda.hondalink.connect",
+            "X-App-Version": GTC_APP_VERSION,
+            "X-Device-Id": self.device_id,
+            "X-Vin-Auth-Date": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),  # noqa: DTZ005 - local time, as the app sends
+            "X-Vin": vin,
+            "BearerToken": self.access_token or "",
+        }
+        form = {"requestdata": json.dumps(requestdata, separators=(",", ":")), "VIN": vin}
+        return await self._send(
+            "POST",
+            f"{GTC_BASE}/api/GW/VinService/RegisterRemoteList",
+            headers=headers,
+            data=form,
+            cookies=cookies,
+        )
+
+    async def _gtc_handshake(self) -> dict[str, str]:
+        """GET /api/VinServiceAuth; returns the session cookies (HICSESSIONKEY, AWSELB)."""
+        headers = {
+            "Accept": "application/json",
+            "Content-Type": "application/json",
+            "User-Agent": APP_USER_AGENT,
+            "X-Service-Key": gtc_service_key(),
+            "X-App-Id": "hondalink.android",
+            "X-App-Version": "1.0",
+            "X-Device-Id": self.device_id,
+        }
+        async with self.session.get(f"{GTC_BASE}/api/VinServiceAuth", headers=headers) as response:
+            await response.read()
+            if response.status != 200:
+                raise HondaLinkCommandError(
+                    f"HondaLink remote-command sign-in failed: HTTP {response.status}",
+                    status=response.status,
+                )
+            return {name: morsel.value for name, morsel in response.cookies.items()}
+
     async def _async_cig_command(
         self,
         engine: str,
@@ -564,13 +695,16 @@ class HondaLinkAPI:
         headers: dict[str, str],
         data: dict[str, Any] | None = None,
         json_body: dict[str, Any] | None = None,
+        cookies: dict[str, str] | None = None,
     ) -> dict[str, Any]:
+        extra: dict[str, Any] = {"cookies": cookies} if cookies else {}
         async with self.session.request(
             method,
             url,
             headers=headers,
             data=data,
             json=json_body,
+            **extra,
         ) as response:
             text = await response.text()
             try:

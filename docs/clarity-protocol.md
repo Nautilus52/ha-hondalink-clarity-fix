@@ -51,6 +51,14 @@ Reply (`CigNONTCUDashboardResponseBody`): `responseBody` has `evStatus`, `fuelLe
 
 ## 2. Older "GTC" backend (`https://www.jp.hondalink.com`)
 
+Confirmed on a 2021 Clarity (November 2026): refresh (`status_update`), `start_acon`,
+`stop_acon`, `start_charge` and `stop_charge` all returned `result_status` `001`, and the car
+then reported `success` in the EV dashboard's `evStatus.commandStatusInfo` within about
+10-50 seconds. The integration implements these in `api.py` (`async_send_clarity_command`)
+and `coordinator.py`. The command names it waits for there are `VEHICLE_STATUS`, `START_AC`,
+`STOP_AC`, `START_CHARGE` and `STOP_CHARGE`. After a stop, `plugStatus` reads `2` (plugged in,
+not charging); while charging it reads `1`.
+
 Used for Clarity remote commands. Since March 2026 its dashboard returns
 `causedBy: "No data is uploaded."` for this vehicle.
 

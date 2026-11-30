@@ -18,10 +18,8 @@ def _ev_position(body: dict) -> tuple[float | None, float | None]:
 
 async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry, async_add_entities: AddEntitiesCallback) -> None:
     coordinator = hass.data[DOMAIN][entry.entry_id][DATA_COORDINATOR]
-    if coordinator.ev_dashboard and None in _ev_position(status_body(coordinator.data or {})):
-        # The Clarity dashboard did not report a position (Find My Car is a
-        # separate command on these vehicles), so there is nothing to track.
-        return
+    # Clarity: the dashboard may not include a position until the car answers a
+    # Refresh (the app's Find My Car), so the tracker can start out unknown.
     async_add_entities([HondaLinkDeviceTracker(coordinator, entry)])
 
 

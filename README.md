@@ -23,7 +23,7 @@ This integration uses the HondaLink Android app API flow, observed while debuggi
 - Buttons for engine start, engine stop, horn, lights, stop horn/lights, and refresh
 - Device tracker from vehicle GPS data when returned by the HondaLink API
 - Configurable lock and unlock command codes for vehicles or markets that use alternate CIG command names
-- Clarity Plug-In Hybrid (`TelematicsPlatform` `2ZSPHEV`): battery level, EV, gas and total range, cabin and outside temperature, plugged in, charging, climate and ignition status (see [Clarity Plug-In Hybrid](#clarity-plug-in-hybrid))
+- Clarity Plug-In Hybrid (`TelematicsPlatform` `2ZSPHEV`): battery level, EV, gas and total range, cabin and outside temperature, plugged in, charging, climate and ignition status, plus remote climate, charging control, live refresh and location (see [Clarity Plug-In Hybrid](#clarity-plug-in-hybrid))
 
 ## Status
 
@@ -101,10 +101,16 @@ Vehicles reporting `TelematicsPlatform` `2ZSPHEV` (2018-2021 Clarity Plug-In Hyb
 
 - Sensors: battery level, EV range, gas range, total range, cabin temperature, outside temperature, last update
 - Binary sensors: plugged in, charging (with the charge schedule as attributes), climate on, ignition on
-- A device tracker, only if Honda reports a position in the dashboard data
-- A Refresh button, which re-reads the latest data without waking the vehicle
+- Switches: Climate (remote climate on/off) and Charging (start/stop charging; the car must be plugged in)
+- A Refresh button, which asks the car for fresh data and its location (the app's Find My Car)
+- A device tracker, filled in from the car's last reported location
+- A Last remote command diagnostic sensor, for example `Climate on: success`. It also shows commands sent from the HondaLink app.
 
-Remote climate, charging control and live refresh are not available yet: for these vehicles the app sends them through Honda's older GTC backend. See `docs/clarity-protocol.md`. Lock, engine and horn/lights entities are not created, as these vehicles do not support them. Honda stopped reporting fuel level, mileage, oil life and warning lamps for 2018-2021 Clarity vehicles in March 2026.
+Commands go through Honda's older GTC backend, as in the HondaLink app (see `docs/clarity-protocol.md`). Honda accepts the command right away; the car usually carries it out within a minute. While it does, the switch shows the requested state and its `waiting_for_car` attribute is `true`; the integration reads the dashboard every 10 seconds until the car reports back, for up to 3 minutes. Only one command runs at a time. When a command finishes, the integration fires a `hondalink_command_result` event with `command` (`refresh`, `climate_on`, `climate_off`, `charge_start` or `charge_stop`) and `result` (`success`, `failure` or `timeout`), for example to send a phone notification when the car reports failure.
+
+The car decides whether a command can run. Remote climate needs the doors and hood closed and enough charge, and may be refused while charging on Level 1. If commands fail in the HondaLink app too, the problem is between Honda and the car: deactivating the vehicle in the HondaLink app and activating it again (with a new PIN) fixed this on a 2021 Clarity.
+
+Lock, engine and horn/lights entities are not created, as these vehicles do not support them. Charge and climate schedules are not supported yet. Honda stopped reporting fuel level, mileage, oil life and warning lamps for 2018-2021 Clarity vehicles in March 2026.
 
 ## Options
 
@@ -164,7 +170,7 @@ It prints your vehicle's `TelematicsPlatform`, the HondaLink features enabled fo
 ## Known Limitations
 
 - Tested against a MY21 telematics HondaLink flow.
-- Clarity Plug-In Hybrid: status only so far; remote commands are not implemented. See [Clarity Plug-In Hybrid](#clarity-plug-in-hybrid).
+- Clarity Plug-In Hybrid: charge and climate schedules are not supported yet. See [Clarity Plug-In Hybrid](#clarity-plug-in-hybrid).
 - Support depends on the vehicle's `TelematicsPlatform`, not its model year; see the troubleshooting section above.
 - EV fields are exposed only when the Honda dashboard payload returns actual values.
 - Lock and unlock command behavior may vary by vehicle, subscription, market, or Honda API changes.

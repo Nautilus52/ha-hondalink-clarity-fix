@@ -64,6 +64,12 @@ APP_USER_AGENT = "HondaLink/5.0.51 (Android)"
 
 IDENTITY_BASE = "https://identity.services.honda.com"
 API_BASE = "https://wsc.hondaweb.com"
+# Older backend the app uses for Clarity remote commands (docs/clarity-protocol.md).
+GTC_BASE = "https://www.jp.hondalink.com"
+# X-Service-Key for GTC: lowercase hex SHA-256 of this salt + the UTC date
+# (yyyyMMdd), as computed by the app (com.honda.common.utils.j0). Same for every user.
+GTC_SERVICE_KEY_SALT = "DL2mBuVQsT7d54c2xaDf94jYe8D35c2p"
+GTC_APP_VERSION = "5.5.4"
 
 HONDALINK_BUSINESS_ID = "HONDALINK CONNECT"
 HONDALINK_SYSTEM_ID = "com.honda.hondalink.cv_android"

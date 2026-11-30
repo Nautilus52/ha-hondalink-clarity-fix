@@ -5,7 +5,7 @@ from typing import Any, Callable
 
 from homeassistant.components.sensor import SensorDeviceClass, SensorEntity, SensorEntityDescription, SensorStateClass
 from homeassistant.config_entries import ConfigEntry
-from homeassistant.const import PERCENTAGE, UnitOfLength, UnitOfPressure, UnitOfSpeed, UnitOfTemperature
+from homeassistant.const import PERCENTAGE, EntityCategory, UnitOfLength, UnitOfPressure, UnitOfSpeed, UnitOfTemperature
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 
@@ -57,6 +57,31 @@ def _ev_temperature_unit(key: str) -> Callable[[dict[str, Any]], str | None]:
 
 def _ev_has(key: str) -> Callable[[dict[str, Any]], bool]:
     return lambda body: key in ev_info(body)
+
+
+# evStatus.commandStatusInfo.command, as named for people. Covers commands from the app too.
+_COMMAND_NAMES = {
+    "VEHICLE_STATUS": "Refresh",
+    "START_AC": "Climate on",
+    "STOP_AC": "Climate off",
+    "START_CHARGE": "Start charging",
+    "STOP_CHARGE": "Stop charging",
+}
+
+
+def _command_status(body: dict[str, Any]) -> dict[str, Any]:
+    info = get_path(body, "evStatus.commandStatusInfo")
+    return info if isinstance(info, dict) else {}
+
+
+def _last_command(body: dict[str, Any]) -> str | None:
+    info = _command_status(body)
+    command = info.get("command")
+    if not command:
+        return None
+    name = _COMMAND_NAMES.get(str(command), str(command))
+    result = info.get("remoteControlResult")
+    return f"{name}: {result}" if result else name
 
 
 def _tire(path: str):
@@ -224,6 +249,19 @@ SENSORS: tuple[HondaLinkSensorDescription, ...] = (
         exists_fn=_ev_has("extTemp"),
         unit_fn=_ev_temperature_unit("extTemp"),
         value_fn=lambda body: to_float(ev_value(body, "extTemp")),
+    ),
+    HondaLinkSensorDescription(
+        key="remote_command",
+        translation_key="remote_command",
+        icon="mdi:remote",
+        entity_category=EntityCategory.DIAGNOSTIC,
+        ev_only=True,
+        exists_fn=lambda body: True,
+        value_fn=_last_command,
+        attr_fn=lambda body: {
+            "command": _command_status(body).get("command"),
+            "result": _command_status(body).get("remoteControlResult"),
+        },
     ),
 )
 
