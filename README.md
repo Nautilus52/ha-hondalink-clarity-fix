@@ -129,6 +129,10 @@ The default lock command is `alk`; the default unlock command is `dulk`.
 
 ## Troubleshooting
 
+### Download diagnostics
+
+Settings > Devices & services > HondaLink > the three-dot menu > Download diagnostics saves the vehicle's latest dashboard data as JSON, for bug reports. It leaves out your account details, tokens and PIN, the VIN, the vehicle's location and the SIM card's ID, and keeps only model details about the vehicle. Check the file before you post it.
+
 ### Could not connect to HondaLink
 
 Restart Home Assistant after updating the custom component, then try setup again. The config flow logs the HondaLink response in a redacted form, so check Home Assistant logs for:

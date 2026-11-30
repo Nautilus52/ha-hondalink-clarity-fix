@@ -45,7 +45,9 @@ def _charge_attributes(body: dict[str, Any]) -> dict[str, Any]:
     # Code meanings beyond "1 = charging" are not documented; expose them raw.
     return {
         "charge_status_code": ev_value(body, "chargeStatus"),
-        "charge_mode_code": ev_value(body, "chargeMode1") or ev_value(body, "chargeMode"),
+        # chargeMode: 0 = 120 V (Level 1), 1 = 240 V (Level 2), as the app reads it.
+        # chargeMode1 is the charge schedule's end mode, shown by its own entity.
+        "charge_mode_code": ev_value(body, "chargeMode"),
         "charge_timer_setting_code": ev_value(body, "currentTimerSetting"),
         # Stored in UTC; shown in Home Assistant's time zone, as the app does.
         "scheduled_charge_start": _local_hhmm(ev_value(body, "chargeStartTime1")),
