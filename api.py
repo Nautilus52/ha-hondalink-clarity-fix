@@ -51,7 +51,7 @@ _LOGGER = logging.getLogger(__name__)
 # Waits (seconds) before trying again when a connection could not be opened at
 # all, for example because the DNS lookup failed. Nothing was sent, so trying
 # again can't repeat a command.
-CONNECT_RETRY_DELAYS = (5, 15)
+CONNECT_RETRY_DELAYS = (5, 15, 30)
 
 
 async def retry_unsent(call, delays: tuple[float, ...] = CONNECT_RETRY_DELAYS):

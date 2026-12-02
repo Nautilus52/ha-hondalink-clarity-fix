@@ -5,7 +5,9 @@ from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from datetime import datetime, time, timedelta
 import logging
+import socket
 from typing import Any
+from urllib.parse import urlsplit
 
 import aiohttp
 from homeassistant.config_entries import ConfigEntry
@@ -26,7 +28,7 @@ from .api import (
     HondaLinkUnsupportedVehicleError,
     telematics_platform,
 )
-from .const import CONF_SCAN_INTERVAL, CONF_VEHICLE_INFO, CONF_VIN, DEFAULT_SCAN_INTERVAL, DOMAIN
+from .const import CONF_SCAN_INTERVAL, CONF_VEHICLE_INFO, CONF_VIN, DEFAULT_SCAN_INTERVAL, DOMAIN, GTC_BASE
 from .util import (
     CLIMATE_SCHEDULE_SHIFT,
     SCHEDULE_DAYS,
@@ -49,6 +51,18 @@ COMMAND_POLL_LIMIT = 18
 # Fired when a Clarity command finishes: data entry_id, command, result
 # (success, failure or timeout). Useful for phone notifications.
 EVENT_COMMAND_RESULT = f"{DOMAIN}_command_result"
+
+# How often to look up the Clarity command server's name in the background, so
+# DNS caches on the network (Pi-hole keeps expired answers for an hour by
+# default) still have it when a command is sent. A cold lookup can take longer
+# than Home Assistant waits.
+DNS_WARM_INTERVAL = timedelta(minutes=10)
+DNS_WARM_TIMEOUT = 30  # seconds
+
+
+async def lookup_host(host: str) -> None:
+    await asyncio.get_running_loop().getaddrinfo(host, 443, type=socket.SOCK_STREAM)
+
 
 # Phases of a Clarity command sent from Home Assistant.
 PHASE_SENDING = "sending"  # on its way to Honda's server
@@ -106,6 +120,8 @@ class HondaLinkDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         # latest command when it finished (to notice later commands from the app).
         self.command_progress: CommandProgress | None = None
         self.command_report_at_finish: tuple[Any, Any] | None = None
+        self._dns_warmed: datetime | None = None
+        self._dns_task: asyncio.Task | None = None
         interval = int(entry.options.get(CONF_SCAN_INTERVAL, DEFAULT_SCAN_INTERVAL))
         super().__init__(
             hass,
@@ -124,7 +140,29 @@ class HondaLinkDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         except HondaLinkError as err:
             raise UpdateFailed(str(err)) from err
         self._async_save_auth()
+        if self.ev_dashboard:
+            self._async_schedule_dns_warm()
         return data
+
+    @callback
+    def _async_schedule_dns_warm(self) -> None:
+        now = dt_util.utcnow()
+        if self._dns_task is not None and not self._dns_task.done():
+            return
+        if self._dns_warmed is not None and now - self._dns_warmed < DNS_WARM_INTERVAL:
+            return
+        self._dns_warmed = now
+        self._dns_task = self.entry.async_create_background_task(
+            self.hass, self._async_warm_dns(), f"{DOMAIN} DNS lookup {self.vin[-6:]}"
+        )
+
+    async def _async_warm_dns(self) -> None:
+        host = urlsplit(GTC_BASE).hostname or ""
+        try:
+            await asyncio.wait_for(lookup_host(host), DNS_WARM_TIMEOUT)
+        except Exception as err:  # noqa: BLE001 - background warm-up must never fail loudly
+            # Only a cache warm-up: a command will look the name up again anyway.
+            _LOGGER.debug("Background DNS lookup of %s failed: %s", host, err)
 
     @callback
     def _async_save_auth(self) -> None:
